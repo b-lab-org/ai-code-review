@@ -93,6 +93,10 @@ inputs:
     description: 'Number of files to review per AI call. Use "all" to send all files at once (default), or a number for batched review (e.g., "1" for per-file, "5" for groups of 5).'
     required: false
     default: 'all'
+  max_grep_output_bytes:
+    description: 'Maximum size in bytes of a single grep_codebase result sent to the AI. Larger results are truncated with a note asking the AI to narrow its search. Prevents provider errors on oversized tool outputs (e.g. Azure OpenAI 10 MiB limit). Default is 102400 (100KB).'
+    required: false
+    default: '102400'
 
 runs:
   using: 'node20'

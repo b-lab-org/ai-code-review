@@ -7,6 +7,7 @@ const core = require("./core-wrapper");
 const {
     MAX_FILE_SIZE_BYTES,
     MAX_GREP_MATCHES_PER_FILE,
+    DEFAULT_MAX_GREP_OUTPUT_BYTES,
     GIT_TIMEOUT_MS,
     GREP_EXCLUDE_PATHS
 } = require("./constants");
@@ -46,6 +47,42 @@ async function _execGit(cwd, args, options = {}) {
         ...options,
     });
     return result.stdout;
+}
+
+/**
+ * Runs a git command, reading at most ~maxBytes of stdout. Output is streamed line
+ * by line (never fully buffered); once the limit is exceeded the process is aborted,
+ * so oversized output is not generated or read. Resolves with { stdout, truncated }.
+ * Rejects with the nano-spawn error (carrying `exitCode`) on a real git failure.
+ */
+async function _execGitCapped(cwd, args, maxBytes) {
+    const controller = new globalThis.AbortController();
+    const subprocess = spawn("git", args, {
+        cwd,
+        timeout: GIT_TIMEOUT_MS,
+        signal: controller.signal,
+    });
+
+    const lines = [];
+    let size = 0;
+    let truncated = false;
+    try {
+        for await (const line of subprocess.stdout) {
+            lines.push(line);
+            size += Buffer.byteLength(line, "utf-8") + 1;
+            if (size > maxBytes) {
+                truncated = true;
+                controller.abort();
+                break;
+            }
+        }
+        await subprocess;
+    } catch (error) {
+        if (!truncated) {
+            throw error;
+        }
+    }
+    return { stdout: lines.join("\n"), truncated };
 }
 
 /**
@@ -141,11 +178,31 @@ function _readFileFromDisk(checkoutDir, filePath) {
 /* -------------------------------------------------------------------------- */
 
 /**
+ * Cuts grep output to at most maxBytes (UTF-8) at a line boundary and appends a
+ * note so the model knows to narrow its search. `wasTruncated` marks output that
+ * was already cut short while reading.
+ */
+function truncateGrepOutput(output, maxBytes, wasTruncated = false) {
+    const buf = Buffer.from(output, "utf-8");
+    if (!wasTruncated && buf.length <= maxBytes) {
+        return output;
+    }
+    // Cut on a byte boundary, drop any partial trailing character, then the partial last line
+    let truncated = buf.subarray(0, maxBytes).toString("utf-8").replace(/\uFFFD$/, "");
+    const lastNewline = truncated.lastIndexOf("\n");
+    if (lastNewline > 0 && buf.length > maxBytes) {
+        truncated = truncated.slice(0, lastNewline);
+    }
+    return `${truncated}\n\n[Output truncated: results exceeded the ${maxBytes} byte limit. Narrow your search with a more specific pattern or a file glob.]`;
+}
+
+/**
  * Creates an async closure that searches the codebase using git grep.
  * When ref is provided, searches at that specific commit.
  * When ref is not provided, searches the working tree.
+ * Output larger than maxOutputBytes is truncated.
  */
-function buildCodebaseSearcher(checkoutDir, ref) {
+function buildCodebaseSearcher(checkoutDir, ref, maxOutputBytes = DEFAULT_MAX_GREP_OUTPUT_BYTES) {
     return async (pattern, fileGlob, caseSensitive) => {
         if (!pattern || typeof pattern !== "string") {
             return "Error: search pattern is required";
@@ -178,13 +235,14 @@ function buildCodebaseSearcher(checkoutDir, ref) {
         }
 
         try {
-            const stdout = await _execGit(checkoutDir, args);
+            // Read at most maxOutputBytes (+1 to detect overflow); git is killed beyond that
+            const { stdout, truncated: readTruncated } = await _execGitCapped(checkoutDir, args, maxOutputBytes);
 
             // When searching at a ref, git grep prefixes output with "ref:path"
             const cleaned = ref
                 ? stdout.replace(new RegExp(`^(\\./|${ref}:)`, "gm"), "")
                 : stdout.replace(/^\.\//gm, "");
-            return cleaned || "No matches found.";
+            return cleaned ? truncateGrepOutput(cleaned, maxOutputBytes, readTruncated) : "No matches found.";
         } catch (error) {
             // git grep returns exit code 1 when no matches found
             if (error.exitCode === 1) {
@@ -355,9 +413,9 @@ class LocalContext {
         return (filePath) => readLocalFile(this._checkoutDir, filePath, ref);
     }
 
-    createCodebaseSearcher(headCommit) {
+    createCodebaseSearcher(headCommit, maxOutputBytes) {
         const ref = _effectiveRef(headCommit);
-        return buildCodebaseSearcher(this._checkoutDir, ref);
+        return buildCodebaseSearcher(this._checkoutDir, ref, maxOutputBytes);
     }
 
     readFile(filePath, headCommit) {

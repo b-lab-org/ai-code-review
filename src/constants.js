@@ -23,6 +23,10 @@ const MAX_CACHE_ENTRIES = 1000;
 // Maximum matches per file for grep
 const MAX_GREP_MATCHES_PER_FILE = 100;
 
+// Default maximum size (bytes) of a single grep_codebase result returned to the model.
+// Providers cap individual tool outputs (e.g. Azure OpenAI: 10 MiB); larger results fail the whole request.
+const DEFAULT_MAX_GREP_OUTPUT_BYTES = 100 * 1024; // 100KB
+
 // Timeout for local git commands (milliseconds)
 const GIT_TIMEOUT_MS = 30000; // 30s
 
@@ -37,6 +41,7 @@ module.exports = {
     LINE_SPAN,
     MAX_CACHE_ENTRIES,
     MAX_GREP_MATCHES_PER_FILE,
+    DEFAULT_MAX_GREP_OUTPUT_BYTES,
     GIT_TIMEOUT_MS,
     GREP_EXCLUDE_PATHS
 };

@@ -92,6 +92,8 @@ With `checkout_dir` enabled, the AI can search the entire codebase during the re
 
 ***batch_size*** - Optional. Number of files to review per AI call. Use `"all"` (default) to send all files in a single request, or a number for batched review (e.g., `"5"` for groups of 5, `"1"` for per-file). When batching is enabled, files are also grouped by total patch size — a new batch starts when either the file count or the cumulative patch size (1MB) is reached. Multiple batch summaries are automatically synthesized into a single cohesive review. Batching is recommended for large PRs to avoid exceeding the AI model's context window.
 
+***max_grep_output_bytes*** - Optional. Maximum size in bytes of a single `grep_codebase` result sent to the AI (default `102400`, i.e. 100KB). Longer results are cut at a line boundary and end with a note asking the AI to narrow its search with a more specific pattern or file glob. This prevents provider errors on oversized tool outputs (e.g. Azure OpenAI rejects a single tool output above 10 MiB). Must be a positive integer.
+
 ## Usage Examples
 
 Create a new `.github/workflows/ai-code-review.yml` file in your GitHub repository. Below are examples for different AI providers:

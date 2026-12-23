@@ -13,7 +13,7 @@ const PerplexityAgent = require("./perplexity-agent");
 const { AI_REVIEW_COMMENT_PREFIX, SUMMARY_SEPARATOR } = require("./constants");
 const { filterPatchHunks, extractRelevantDiffHunk } = require("./patch-utils");
 const { LocalContext } = require("./checkout-dir-utils");
-const { MAX_FILE_SIZE_BYTES } = require("./constants");
+const { MAX_FILE_SIZE_BYTES, DEFAULT_MAX_GREP_OUTPUT_BYTES } = require("./constants");
 
 /* -------------------------------------------------------------------------- */
 /*                               Sanitizers                                   */
@@ -95,6 +95,7 @@ class InputProcessor {
         this._localContext = null;
         this._codebaseSearcher = null;
         this._batchSize = "all";
+        this._maxGrepOutputBytes = DEFAULT_MAX_GREP_OUTPUT_BYTES;
     }
 
     /* ----------------------------- Public API ------------------------------ */
@@ -141,6 +142,8 @@ class InputProcessor {
         this._aiBotUsername = sanitizeString(core.getInput("ai_bot_username")) || "github-actions[bot]";
         const batchSizeRaw = sanitizeString(core.getInput("batch_size")).toLowerCase() || "all";
         this._batchSize = batchSizeRaw === "all" ? "all" : Number(batchSizeRaw);
+        const maxGrepRaw = sanitizeString(core.getInput("max_grep_output_bytes"));
+        this._maxGrepOutputBytes = maxGrepRaw === "" ? DEFAULT_MAX_GREP_OUTPUT_BYTES : Number(maxGrepRaw);
 
         core.info(`AI bot username: ${this._aiBotUsername}`);
 
@@ -199,6 +202,10 @@ class InputProcessor {
 
         if (this._batchSize !== "all" && (!Number.isInteger(this._batchSize) || this._batchSize < 1)) {
             throw new Error(`batch_size must be "all" or a positive integer, got: "${this._batchSize}"`);
+        }
+
+        if (!Number.isInteger(this._maxGrepOutputBytes) || this._maxGrepOutputBytes < 1) {
+            throw new Error(`max_grep_output_bytes must be a positive integer, got: "${this._maxGrepOutputBytes}"`);
         }
     }
 
@@ -489,7 +496,7 @@ class InputProcessor {
     _setupReviewTools() {
         if (this._localContext.hasLocalAccess) {
             this._fileContentGetter = this._localContext.createFileGetter(this._headCommit);
-            this._codebaseSearcher = this._localContext.createCodebaseSearcher(this._headCommit);
+            this._codebaseSearcher = this._localContext.createCodebaseSearcher(this._headCommit, this._maxGrepOutputBytes);
         } else {
             this._fileContentGetter = filePath =>
                 this._githubAPI.getContent(this._owner, this._repo, this._baseCommit, this._headCommit, filePath);
@@ -542,6 +549,7 @@ class InputProcessor {
     get failAction() { return this._failAction; }
     get previousComments() { return this._previousAIComments; }
     get batchSize() { return this._batchSize; }
+    get maxGrepOutputBytes() { return this._maxGrepOutputBytes; }
 }
 
 module.exports = InputProcessor;
