@@ -308,16 +308,20 @@ function parseDiffFileSection(diffSection) {
             status = "added";
         } else if (file.deleted) {
             status = "removed";
-        } else if (file.renamed) {
+        } else if (file.from && file.to && file.from !== file.to) {
+            // parse-diff has no "renamed" flag: a different path before and after means a rename
             status = "renamed";
         }
+
+        // parse-diff reports /dev/null as the path before an added file and after a deleted one
+        const filename = [file.to, file.from].find(name => name && name !== "/dev/null");
 
         // Extract raw patch: everything from the first hunk header onwards
         const patchMatch = diffSection.match(/^@@/m);
         const patch = patchMatch ? diffSection.slice(patchMatch.index) : undefined;
 
         return {
-            filename: file.to || file.from || "unknown",
+            filename: filename || "unknown",
             status,
             patch,
             additions: file.additions,
