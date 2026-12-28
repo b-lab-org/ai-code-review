@@ -13,7 +13,8 @@ const PerplexityAgent = require("./perplexity-agent");
 const { AI_REVIEW_COMMENT_PREFIX, SUMMARY_SEPARATOR } = require("./constants");
 const { filterPatchHunks, extractRelevantDiffHunk } = require("./patch-utils");
 const { LocalContext } = require("./checkout-dir-utils");
-const { MAX_FILE_SIZE_BYTES, DEFAULT_MAX_GREP_OUTPUT_BYTES } = require("./constants");
+const { MAX_FILE_SIZE_BYTES, DEFAULT_MAX_GREP_OUTPUT_BYTES, DEFAULT_MAX_REVIEW_RULES_BYTES } = require("./constants");
+const reviewRules = require("./review-rules");
 
 /* -------------------------------------------------------------------------- */
 /*                               Sanitizers                                   */
@@ -88,14 +89,15 @@ class InputProcessor {
         this._filteredDiffs = [];
         this._fileContentGetter = null;
         this._fileCommentator = null;
-        this._reviewRulesFile = null;
-        this._reviewRulesContent = null;
+        this._reviewRulesPatterns = [];
+        this._reviewRules = [];
         this._aiBotUsername = null;
         this._previousAIComments = [];
         this._localContext = null;
         this._codebaseSearcher = null;
         this._batchSize = "all";
         this._maxGrepOutputBytes = DEFAULT_MAX_GREP_OUTPUT_BYTES;
+        this._maxReviewRulesBytes = DEFAULT_MAX_REVIEW_RULES_BYTES;
     }
 
     /* ----------------------------- Public API ------------------------------ */
@@ -138,12 +140,14 @@ class InputProcessor {
         this._excludeExtensions = sanitizeString(core.getInput("exclude_extensions"));
         this._includePaths = sanitizePath(core.getInput("include_paths"));
         this._excludePaths = sanitizePath(core.getInput("exclude_paths"));
-        this._reviewRulesFile = sanitizePath(core.getInput("review_rules_file"));
+        this._reviewRulesPatterns = reviewRules.parseList(core.getInput("review_rules_file"));
         this._aiBotUsername = sanitizeString(core.getInput("ai_bot_username")) || "github-actions[bot]";
         const batchSizeRaw = sanitizeString(core.getInput("batch_size")).toLowerCase() || "all";
         this._batchSize = batchSizeRaw === "all" ? "all" : Number(batchSizeRaw);
         const maxGrepRaw = sanitizeString(core.getInput("max_grep_output_bytes"));
         this._maxGrepOutputBytes = maxGrepRaw === "" ? DEFAULT_MAX_GREP_OUTPUT_BYTES : Number(maxGrepRaw);
+        const maxRulesRaw = sanitizeString(core.getInput("max_review_rules_bytes"));
+        this._maxReviewRulesBytes = maxRulesRaw === "" ? DEFAULT_MAX_REVIEW_RULES_BYTES : Number(maxRulesRaw);
 
         core.info(`AI bot username: ${this._aiBotUsername}`);
 
@@ -168,7 +172,7 @@ class InputProcessor {
             core.info("Using default: exclude no paths");
         }
 
-        if (!this._reviewRulesFile) {
+        if (this._reviewRulesPatterns.length === 0) {
             core.info("No custom review rules file specified.");
         }
     }
@@ -204,6 +208,9 @@ class InputProcessor {
             throw new Error(`batch_size must be "all" or a positive integer, got: "${this._batchSize}"`);
         }
 
+        if (!Number.isInteger(this._maxReviewRulesBytes) || this._maxReviewRulesBytes < 1) {
+            throw new Error(`max_review_rules_bytes must be a positive integer, got: "${this._maxReviewRulesBytes}"`);
+        }
         if (!Number.isInteger(this._maxGrepOutputBytes) || this._maxGrepOutputBytes < 1) {
             throw new Error(`max_grep_output_bytes must be a positive integer, got: "${this._maxGrepOutputBytes}"`);
         }
@@ -471,25 +478,26 @@ class InputProcessor {
     }
 
     async _loadReviewRules() {
-        if (this._reviewRulesFile) {
-            core.info(`Attempting to load review rules from: ${this._reviewRulesFile}`);
-            try {
-                if (this._localContext.hasLocalAccess) {
-                    this._reviewRulesContent = this._localContext.readFile(this._reviewRulesFile, this._headCommit);
-                } else {
-                    this._reviewRulesContent = await this._githubAPI.getContent(
-                        this._owner,
-                        this._repo,
-                        this._headCommit, // Use head commit to get the latest version of the rules file
-                        this._headCommit,
-                        this._reviewRulesFile
-                    );
-                }
-                core.info("Successfully loaded review rules.");
-            } catch (error) {
-                core.warning(`Could not load review rules from ${this._reviewRulesFile}: ${error.message}`);
-                this._reviewRulesContent = null; // Ensure it's null if loading fails
+        if (this._reviewRulesPatterns.length === 0) {
+            return;
+        }
+        core.info(`Loading review rules from: ${this._reviewRulesPatterns.join(", ")}`);
+        // Rules are read at the head commit to get the latest version of the files.
+        const sources = this._localContext.hasLocalAccess
+            ? {
+                listFiles: () => this._localContext.listFiles(this._headCommit),
+                readFile: filePath => this._localContext.readTextFile(filePath, this._headCommit),
             }
+            : {
+                listFiles: () => this._githubAPI.listFiles(this._owner, this._repo, this._headCommit),
+                readFile: filePath => this._githubAPI.getFileContent(this._owner, this._repo, this._headCommit, this._headCommit, filePath),
+            };
+        try {
+            this._reviewRules = await reviewRules.loadRules(this._reviewRulesPatterns, sources);
+            core.info(`Loaded ${this._reviewRules.length} review rules file(s).`);
+        } catch (error) {
+            core.warning(`Could not load review rules: ${error.message}`);
+            this._reviewRules = [];
         }
     }
 
@@ -522,17 +530,17 @@ class InputProcessor {
     getAIAgent() {
         switch (this._aiProvider) {
             case "openai":
-                return new OpenAIAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new OpenAIAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             case "anthropic":
-                return new AnthropicAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new AnthropicAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             case "google":
-                return new GoogleAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new GoogleAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             case "deepseek":
-                return new DeepseekAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new DeepseekAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             case "x":
-                return new XAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new XAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             case "perplexity":
-                return new PerplexityAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, this._reviewRulesContent, this._codebaseSearcher);
+                return new PerplexityAgent(this._apiKey, this._fileContentGetter, this._fileCommentator, this._model, null, this._codebaseSearcher);
             default:
                 throw new Error(`Unsupported AI provider: ${this._aiProvider}`);
         }
@@ -550,6 +558,10 @@ class InputProcessor {
     get previousComments() { return this._previousAIComments; }
     get batchSize() { return this._batchSize; }
     get maxGrepOutputBytes() { return this._maxGrepOutputBytes; }
+
+    get reviewRules() { return this._reviewRules; }
+
+    get maxReviewRulesBytes() { return this._maxReviewRulesBytes; }
 }
 
 module.exports = InputProcessor;

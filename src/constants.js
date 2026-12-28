@@ -27,6 +27,10 @@ const MAX_GREP_MATCHES_PER_FILE = 100;
 // Providers cap individual tool outputs (e.g. Azure OpenAI: 10 MiB); larger results fail the whole request.
 const DEFAULT_MAX_GREP_OUTPUT_BYTES = 100 * 1024; // 100KB
 
+// Default maximum size (bytes) of the review rules added to the system prompt of one batch.
+// The system prompt is resent on every iteration, so this bounds the cost of rules files.
+const DEFAULT_MAX_REVIEW_RULES_BYTES = 100 * 1024; // 100KB
+
 // Timeout for local git commands (milliseconds)
 const GIT_TIMEOUT_MS = 30000; // 30s
 
@@ -42,6 +46,7 @@ module.exports = {
     MAX_CACHE_ENTRIES,
     MAX_GREP_MATCHES_PER_FILE,
     DEFAULT_MAX_GREP_OUTPUT_BYTES,
+    DEFAULT_MAX_REVIEW_RULES_BYTES,
     GIT_TIMEOUT_MS,
     GREP_EXCLUDE_PATHS
 };

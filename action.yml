@@ -80,8 +80,12 @@ inputs:
     required: false
     default: 'false'
   review_rules_file:
-    description: 'Path to a file containing custom review rules to be added to the AI system prompt.'
+    description: 'Review rules added to the AI system prompt: one path or glob per line (or comma-separated). A file with a "paths" list in its front matter is only used for batches that contain a matching file.'
     required: false
+  max_review_rules_bytes:
+    description: 'Maximum size in bytes of the review rules added to the system prompt of one batch. Default is 102400 (100KB).'
+    required: false
+    default: '102400'
   ai_bot_username:
     description: 'GitHub username of the AI bot making review comments (used to filter previous comments). Default is "github-actions[bot]"'
     required: false

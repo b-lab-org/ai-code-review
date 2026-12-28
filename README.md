@@ -86,7 +86,9 @@ With `checkout_dir` enabled, the AI can search the entire codebase during the re
 
 ***fail_action_if_review_failed*** - Optional. If set to true, the action fails when the review process fails. Default is 'false'.
 
-***review_rules_file*** - Optional. Path to a file in the repository containing custom review rules to be added to the AI system prompt.
+***review_rules_file*** - Optional. Review rules, from files in the repository, to be added to the AI system prompt. Give one path or glob per line (or comma-separated), e.g. `REVIEW.md` and `docs/*.md`. Files are read at the PR head commit. A file may start with YAML front matter containing a `paths` list of globs (the format of Claude Code rule files): it is then only used for a batch that contains a changed file matching one of the globs. Files with no `paths` are used for every batch. Rules appear in the prompt in the order you list them (files matched by one glob are sorted by name). Files are reviewed in batches sorted by path, see `batch_size`.
+
+***max_review_rules_bytes*** - Optional. Maximum size in bytes of the review rules added to the system prompt of one batch (default `102400`, i.e. 100KB). A rules file that does not fit is left out whole (later, smaller files can still be added) and a warning names it. The system prompt is sent with every request, so keep this small. Must be a positive integer.
 
 ***checkout_dir*** - Optional. Path to a git checkout of the repository. When provided, enables the AI to search the entire codebase using a grep tool (powered by `git grep`), allowing it to verify assumptions (e.g., checking if a removed function is still referenced elsewhere) before posting comments. This significantly reduces false positives and speculative comments. **Important:** You must check out the PR head commit specifically with `ref: ${{ github.event.pull_request.head.sha }}` in your `actions/checkout` step. By default, `actions/checkout` checks out a synthetic merge commit whose SHA differs from the PR head — this causes `git show` and `git grep` to fail when looking up files at the PR head commit.
 

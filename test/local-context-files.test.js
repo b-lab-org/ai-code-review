@@ -3,6 +3,7 @@ const path = require("path");
 
 const { LocalContext } = require("../src/checkout-dir-utils");
 const { MAX_FILE_SIZE_BYTES } = require("../src/constants");
+const { FileReadError } = require("../src/file-read-error");
 const { createRepo } = require("./helpers/git-repo");
 
 const WORKING_TREE = "WORKING_TREE";
@@ -145,5 +146,125 @@ describe("LocalContext.createFileGetter", () => {
     test("reads the working tree for WORKING_TREE", () => {
         const getFile = new LocalContext(repo.dir).createFileGetter(WORKING_TREE);
         expect(getFile("src/nested/deep.js")).toBe("deep\n");
+    });
+});
+
+describe("LocalContext.listFiles", () => {
+    test("lists the files at a git ref, including those in subdirectories", async () => {
+        const files = await new LocalContext(repo.dir).listFiles(headSha);
+        expect(files).toEqual(expect.arrayContaining(["src/app.js", "src/nested/deep.js", "binary.bin", "big.txt"]));
+        expect(files).not.toContain("untracked-listing.txt");
+    });
+
+    test("for the working tree it includes untracked files but not ignored ones", async () => {
+        repo.writeFile(".gitignore", "ignored.log\n");
+        repo.writeFile("ignored.log", "x");
+        repo.writeFile("untracked-listing.txt", "x");
+        try {
+            const files = await new LocalContext(repo.dir).listFiles(WORKING_TREE);
+            expect(files).toContain("untracked-listing.txt");
+            expect(files).not.toContain("ignored.log");
+        } finally {
+            fs.rmSync(path.join(repo.dir, ".gitignore"));
+            fs.rmSync(path.join(repo.dir, "ignored.log"));
+            fs.rmSync(path.join(repo.dir, "untracked-listing.txt"));
+        }
+    });
+
+    test("an unknown ref rejects", async () => {
+        await expect(new LocalContext(repo.dir).listFiles("nope-ref")).rejects.toThrow();
+    });
+});
+
+describe.each([
+    ["git ref", () => headSha],
+    ["working tree", () => WORKING_TREE],
+])("LocalContext.readTextFile from the %s", (_name, getRef) => {
+    let ctx;
+    beforeAll(() => {
+        ctx = new LocalContext(repo.dir);
+    });
+
+    const failure = (filePath) => {
+        try {
+            ctx.readTextFile(filePath, getRef());
+        } catch (error) {
+            return error;
+        }
+        throw new Error(`expected readTextFile(${filePath}) to throw`);
+    };
+
+    test("returns the text of a file", () => {
+        expect(ctx.readTextFile("src/app.js", getRef())).toBe("line one\nline two\n");
+    });
+
+    test.each([
+        ["missing.js", "error"],
+        ["binary.bin", "binary"],
+        ["big.txt", "too-large"],
+    ])("%s throws a FileReadError with reason %s", (filePath, reason) => {
+        const error = failure(filePath);
+        expect(error).toBeInstanceOf(FileReadError);
+        expect(error.reason).toBe(reason);
+    });
+
+    test("the placeholder of the error is exactly what readFile returns", () => {
+        for (const filePath of ["missing.js", "binary.bin", "big.txt"]) {
+            expect(failure(filePath).placeholder).toBe(ctx.readFile(filePath, getRef()));
+        }
+    });
+});
+
+describe("LocalContext.readTextFile: working tree only", () => {
+    test("a directory and a path outside the checkout throw with their own reasons", () => {
+        const ctx = new LocalContext(repo.dir);
+        expect(() => ctx.readTextFile("src", WORKING_TREE)).toThrow(expect.objectContaining({ reason: "directory" }));
+        expect(() => ctx.readTextFile("../x.txt", WORKING_TREE)).toThrow(expect.objectContaining({ reason: "denied" }));
+    });
+});
+
+describe("LocalContext.readTextFile: symbolic links", () => {
+    let linkRepo;
+    let commit;
+    beforeAll(() => {
+        linkRepo = createRepo("symlink-");
+        linkRepo.writeFile("docs/go.md", "GO RULES\n");
+        fs.mkdirSync(path.join(linkRepo.dir, ".claude/rules"), { recursive: true });
+        fs.symlinkSync("../../docs/go.md", path.join(linkRepo.dir, ".claude/rules/go.md"));
+        fs.symlinkSync("go.md", path.join(linkRepo.dir, ".claude/rules/chain.md"));
+        fs.symlinkSync("../../../outside.md", path.join(linkRepo.dir, ".claude/rules/escape.md"));
+        fs.symlinkSync("/etc/hostname", path.join(linkRepo.dir, ".claude/rules/absolute.md"));
+        fs.symlinkSync("../../docs", path.join(linkRepo.dir, ".claude/rules/to-dir.md"));
+        fs.symlinkSync("loop-b.md", path.join(linkRepo.dir, ".claude/rules/loop-a.md"));
+        fs.symlinkSync("loop-a.md", path.join(linkRepo.dir, ".claude/rules/loop-b.md"));
+        commit = linkRepo.commitAll("symlinks");
+    });
+    afterAll(() => linkRepo.remove());
+
+    const read = (file, ref) => new LocalContext(linkRepo.dir).readTextFile(file, ref);
+
+    test.each([["commit", () => commit], ["working tree", () => WORKING_TREE]])("a link to a file returns the file content (%s)", (_n, ref) => {
+        expect(read(".claude/rules/go.md", ref())).toBe("GO RULES\n");
+    });
+
+    test("a chain of links is followed", () => {
+        expect(read(".claude/rules/chain.md", commit)).toBe("GO RULES\n");
+    });
+
+    test("a link that does not lead to a file in the repository is not shown, like the GitHub API", () => {
+        for (const link of ["escape", "absolute", "loop-a", "to-dir"]) {
+            expect(() => read(`.claude/rules/${link}.md`, commit)).toThrow(expect.objectContaining({ reason: "not-file" }));
+            expect(new LocalContext(linkRepo.dir).readFile(`.claude/rules/${link}.md`, commit)).toBe("[symlink not shown]");
+        }
+    });
+
+    test("a missing file still fails as before", () => {
+        expect(() => read("nope.md", commit)).toThrow(FileReadError);
+    });
+
+    test("readFile and the file getter used during a review follow links too", () => {
+        const ctx = new LocalContext(linkRepo.dir);
+        expect(ctx.readFile(".claude/rules/go.md", commit)).toBe("GO RULES\n");
+        expect(ctx.createFileGetter(commit)(".claude/rules/go.md")).toBe("GO RULES\n");
     });
 });

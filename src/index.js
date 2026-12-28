@@ -1,5 +1,6 @@
 const InputProcessor = require("./input-processor");
 const core = require("./core-wrapper");
+const { selectRulesForFiles } = require("./review-rules");
 const { AI_REVIEW_COMMENT_PREFIX, SUMMARY_SEPARATOR, MAX_FILE_SIZE_BYTES } = require("./constants");
 
 function splitIntoBatches(files, batchSize) {
@@ -41,7 +42,9 @@ const main = async () => {
         }
 
         const aiAgent = inputProcessor.getAIAgent();
-        const batches = splitIntoBatches(inputProcessor.filteredDiffs, inputProcessor.batchSize);
+        // Sorting by path keeps files of the same area together, so a batch loads fewer unrelated rules.
+        const sortedDiffs = [...inputProcessor.filteredDiffs].sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
+        const batches = splitIntoBatches(sortedDiffs, inputProcessor.batchSize);
         const allPreviousComments = inputProcessor.previousComments;
         const batchSummaries = [];
 
@@ -51,6 +54,14 @@ const main = async () => {
             const batchComments = allPreviousComments.filter(c => batchFiles.has(c.path));
             const batchNames = batch.map(f => f.filename).join(", ");
             core.info(`Reviewing batch ${i + 1}/${batches.length}: ${batchNames}`);
+            const rules = selectRulesForFiles(inputProcessor.reviewRules, batch.map(f => f.filename), inputProcessor.maxReviewRulesBytes);
+            aiAgent.setReviewRulesContent(rules.text);
+            if (inputProcessor.reviewRules.length > 0) {
+                core.info(`Batch ${i + 1}: using ${rules.included.length} review rules file(s) (${rules.bytes} bytes): ${rules.included.join(", ")}`);
+                if (rules.dropped.length > 0) {
+                    core.warning(`Batch ${i + 1}: review rules exceed max_review_rules_bytes, dropped: ${rules.dropped.join(", ")}`);
+                }
+            }
             const summary = await aiAgent.doReview(batch, batchComments);
             if (summary && typeof summary === 'string' && summary.trim() !== '') {
                 batchSummaries.push(summary.trim());

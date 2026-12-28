@@ -12,6 +12,7 @@ const {
     GREP_EXCLUDE_PATHS
 } = require("./constants");
 const { parseDiffFileSection } = require("./patch-utils");
+const { FileReadError } = require("./file-read-error");
 
 /* -------------------------------------------------------------------------- */
 /*                             Path safety                                     */
@@ -105,72 +106,116 @@ function validateCheckoutDir(dirPath) {
  * Reads a single file from the checkout directory.
  * When ref is provided, reads from git at that commit via `git show`.
  * When ref is not provided, reads from the filesystem (working tree).
- * Returns file content as a UTF-8 string, or an error/info message string.
+ * Returns the content as a UTF-8 string. Throws a FileReadError when the file cannot be returned as text
+ * (missing, too large, binary, a directory, or outside the checkout directory).
+ * Like the GitHub contents API, a symbolic link to a file in the repository returns that file's content.
+ */
+function readLocalFileOrThrow(checkoutDir, filePath, ref) {
+    try {
+        return ref ? _readFileFromGit(checkoutDir, filePath, ref) : _readFileFromDisk(checkoutDir, filePath);
+    } catch (error) {
+        if (error instanceof FileReadError) {
+            throw error;
+        }
+        throw new FileReadError("error", `Error reading file: ${error.message}`);
+    }
+}
+
+/**
+ * Same as readLocalFileOrThrow, but returns a placeholder text for the AI model
+ * (e.g. "[Binary file not shown in review]") instead of throwing.
  */
 function readLocalFile(checkoutDir, filePath, ref) {
-    if (ref) {
-        return _readFileFromGit(checkoutDir, filePath, ref);
+    try {
+        return readLocalFileOrThrow(checkoutDir, filePath, ref);
+    } catch (error) {
+        return error.placeholder;
     }
-    return _readFileFromDisk(checkoutDir, filePath);
+}
+
+/** How many symbolic links in a row are followed before giving up (protects against loops). */
+const MAX_SYMLINK_HOPS = 5;
+
+/**
+ * Follows symbolic links in a commit and returns the path of the file they lead to (filePath itself when it is not a link).
+ * `git show` of a link returns only the link text, so the link has to be resolved to read the real file.
+ * Like the GitHub contents API, a link that does not lead to a file inside the repository is not shown.
+ */
+function _resolveSymlinksInGit(checkoutDir, filePath, ref) {
+    const git = args => execFileSync("git", args, { cwd: checkoutDir, encoding: "utf-8" });
+
+    for (let hops = 0; ; hops++) {
+        // `git ls-tree` prints "<mode> <type> <hash>\t<path>"; an empty output means the path does not exist.
+        const [mode, type] = git(["ls-tree", ref, "--", filePath]).split("\t")[0].split(" ");
+        if (mode !== "120000") {
+            if (hops > 0 && type !== "blob") {
+                throw new FileReadError("not-file", "symlink not shown");
+            }
+            return filePath;
+        }
+
+        const linkText = git(["show", `${ref}:${filePath}`]).trim();
+        // The link text is relative to the folder of the link; an absolute one replaces the whole path.
+        const target = safePath(checkoutDir, path.resolve(checkoutDir, path.dirname(filePath), linkText));
+        if (target === null || hops === MAX_SYMLINK_HOPS) {
+            throw new FileReadError("not-file", "symlink not shown");
+        }
+        filePath = path.relative(checkoutDir, target).split(path.sep).join("/");
+    }
 }
 
 function _readFileFromGit(checkoutDir, filePath, ref) {
-    try {
-        const buf = execFileSync("git", ["show", `${ref}:${filePath}`], {
-            cwd: checkoutDir,
-            maxBuffer: MAX_FILE_SIZE_BYTES + 1024,
-        });
+    filePath = _resolveSymlinksInGit(checkoutDir, filePath, ref);
 
-        if (buf.length > MAX_FILE_SIZE_BYTES) {
-            return `[File too large (${Math.round(buf.length / 1024)}KB) - skipped for review]`;
-        }
+    const buf = execFileSync("git", ["show", `${ref}:${filePath}`], {
+        cwd: checkoutDir,
+        maxBuffer: MAX_FILE_SIZE_BYTES + 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+    });
 
-        // Binary detection: check for null bytes in first 8KB
-        const sample = buf.slice(0, Math.min(8192, buf.length));
-        if (sample.includes(0)) {
-            return "[Binary file not shown in review]";
-        }
-
-        return buf.toString("utf-8");
-    } catch (error) {
-        return `[Error reading file: ${error.message}]`;
+    if (buf.length > MAX_FILE_SIZE_BYTES) {
+        throw new FileReadError("too-large", `File too large (${Math.round(buf.length / 1024)}KB) - skipped for review`);
     }
+
+    // Binary detection: check for null bytes in first 8KB
+    const sample = buf.slice(0, Math.min(8192, buf.length));
+    if (sample.includes(0)) {
+        throw new FileReadError("binary", "Binary file not shown in review");
+    }
+
+    return buf.toString("utf-8");
 }
 
 function _readFileFromDisk(checkoutDir, filePath) {
     const fullPath = safePath(checkoutDir, filePath);
     if (!fullPath) {
-        return `[Access denied: path "${filePath}" is outside checkout directory]`;
+        throw new FileReadError("denied", `Access denied: path "${filePath}" is outside checkout directory`);
     }
 
+    const stat = fs.statSync(fullPath);
+
+    if (stat.isDirectory()) {
+        const entries = fs.readdirSync(fullPath);
+        throw new FileReadError("directory", `Directory content: ${entries.join(", ")}`);
+    }
+
+    if (stat.size > MAX_FILE_SIZE_BYTES) {
+        throw new FileReadError("too-large", `File too large (${Math.round(stat.size / 1024)}KB) - skipped for review`);
+    }
+
+    // Binary detection: check for null bytes in first 8KB
+    const sample = Buffer.alloc(Math.min(8192, stat.size));
+    const fd = fs.openSync(fullPath, "r");
     try {
-        const stat = fs.statSync(fullPath);
-
-        if (stat.isDirectory()) {
-            const entries = fs.readdirSync(fullPath);
-            return `[Directory content: ${entries.join(", ")}]`;
-        }
-
-        if (stat.size > MAX_FILE_SIZE_BYTES) {
-            return `[File too large (${Math.round(stat.size / 1024)}KB) - skipped for review]`;
-        }
-
-        // Binary detection: check for null bytes in first 8KB
-        const sample = Buffer.alloc(Math.min(8192, stat.size));
-        const fd = fs.openSync(fullPath, "r");
-        try {
-            fs.readSync(fd, sample, 0, sample.length, 0);
-        } finally {
-            fs.closeSync(fd);
-        }
-        if (sample.includes(0)) {
-            return "[Binary file not shown in review]";
-        }
-
-        return fs.readFileSync(fullPath, "utf-8");
-    } catch (error) {
-        return `[Error reading file: ${error.message}]`;
+        fs.readSync(fd, sample, 0, sample.length, 0);
+    } finally {
+        fs.closeSync(fd);
     }
+    if (sample.includes(0)) {
+        throw new FileReadError("binary", "Binary file not shown in review");
+    }
+
+    return fs.readFileSync(fullPath, "utf-8");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -418,9 +463,25 @@ class LocalContext {
         return buildCodebaseSearcher(this._checkoutDir, ref, maxOutputBytes);
     }
 
+    /** Lists the files of the repository at headCommit (tracked and untracked files for the working tree). */
+    async listFiles(headCommit) {
+        const ref = _effectiveRef(headCommit);
+        const args = ref
+            ? ["ls-tree", "-r", "--name-only", "-z", ref]
+            : ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+        const output = await _execGit(this._checkoutDir, args);
+        return output.split("\0").filter(Boolean);
+    }
+
     readFile(filePath, headCommit) {
         const ref = _effectiveRef(headCommit);
         return readLocalFile(this._checkoutDir, filePath, ref);
+    }
+
+    /** Like readFile, but throws a FileReadError instead of returning a placeholder text. */
+    readTextFile(filePath, headCommit) {
+        const ref = _effectiveRef(headCommit);
+        return readLocalFileOrThrow(this._checkoutDir, filePath, ref);
     }
 }
 

@@ -1,5 +1,5 @@
 const InputProcessor = require("../src/input-processor");
-const { DEFAULT_MAX_GREP_OUTPUT_BYTES } = require("../src/constants");
+const { DEFAULT_MAX_GREP_OUTPUT_BYTES, DEFAULT_MAX_REVIEW_RULES_BYTES } = require("../src/constants");
 
 const REQUIRED_INPUTS = {
     INPUT_REPO: "repo",
@@ -165,5 +165,24 @@ describe("_filterChangedFiles", () => {
 
     test("files without a patch (e.g. binary or renamed) are kept", () => {
         expect(filter("", "", "", "", [{ filename: "image.png" }])).toEqual(["image.png"]);
+    });
+});
+
+describe("review rules inputs", () => {
+    test("review_rules_file is a list of paths and globs", () => {
+        const processor = readAndValidate({ INPUT_REVIEW_RULES_FILE: "REVIEW.md\n docs/*.md, docs/{a,b}.md\nREVIEW.md" });
+        expect(processor._reviewRulesPatterns).toEqual(["REVIEW.md", "docs/*.md", "docs/{a,b}.md"]);
+    });
+
+    test("review_rules_file defaults to no rules", () => {
+        expect(readAndValidate()._reviewRulesPatterns).toEqual([]);
+    });
+
+    test("max_review_rules_bytes defaults, accepts a positive integer, and rejects anything else", () => {
+        expect(readAndValidate().maxReviewRulesBytes).toBe(DEFAULT_MAX_REVIEW_RULES_BYTES);
+        expect(readAndValidate({ INPUT_MAX_REVIEW_RULES_BYTES: "5000" }).maxReviewRulesBytes).toBe(5000);
+        for (const value of ["0", "-1", "1.5", "abc"]) {
+            expect(() => readAndValidate({ INPUT_MAX_REVIEW_RULES_BYTES: value })).toThrow("max_review_rules_bytes must be a positive integer");
+        }
     });
 });

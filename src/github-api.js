@@ -1,6 +1,7 @@
 const github = require("@actions/github");
 const core = require("./core-wrapper");
 const { MAX_FILE_SIZE_BYTES } = require("./constants");
+const { FileReadError } = require("./file-read-error");
 
 class GitHubAPI {
     constructor(token) {
@@ -32,10 +33,9 @@ class GitHubAPI {
      * Retrieves the content of a file and determines whether to show it as text
      * or mark it as binary.  The logic prefers hard information returned by
      * GitHub (diff patch / metadata) and avoids ad-hoc heuristics.
+     * Returns the decoded text. Throws a FileReadError when the file cannot be returned as text.
      */
-    async getContent(owner, repo, baseRef, actualRef, filePath) {
-        core.info(`getContent(${baseRef}, ${actualRef}, ${filePath})`);
-
+    async getFileContent(owner, repo, baseRef, actualRef, filePath) {
         try {
             const { data: fileMetadata } = await this.octokit.rest.repos.getContent({
                 owner,
@@ -49,10 +49,10 @@ class GitHubAPI {
                 const directoryContent = fileMetadata
                     .map(item => `${item.name}${item.type === "dir" ? "/" : ""}`)
                     .join(", ");
-                return `[Directory content: ${directoryContent}]`;
+                throw new FileReadError("directory", `Directory content: ${directoryContent}`);
             }
             if (fileMetadata.type !== "file") {
-                return `[${fileMetadata.type} not shown]`;
+                throw new FileReadError("not-file", `${fileMetadata.type} not shown`);
             }
 
             // ─────────────  guard on gigantic files  ─────────────
@@ -60,32 +60,35 @@ class GitHubAPI {
                 core.warning(
                     `File ${filePath} is too large (${fileMetadata.size} bytes), skipping review`
                 );
-                return `[File too large (${Math.round(fileMetadata.size / 1024)}KB) - skipped for review]`;
+                throw new FileReadError("too-large", `File too large (${Math.round(fileMetadata.size / 1024)}KB) - skipped for review`);
             }
 
             // ─────────────  text / binary decision  ─────────────
             let isTextFile;
 
             // 1.  If the file is part of the diff, trust the presence / absence of "patch".
-            try {
-                const { data: comparison } =
-                    await this.octokit.rest.repos.compareCommits({
-                        owner,
-                        repo,
-                        base: baseRef,
-                        head: actualRef,
-                    });
+            //     Comparing a commit with itself gives an empty diff, so the call is skipped then.
+            if (baseRef !== actualRef) {
+                try {
+                    const { data: comparison } =
+                        await this.octokit.rest.repos.compareCommits({
+                            owner,
+                            repo,
+                            base: baseRef,
+                            head: actualRef,
+                        });
 
-                const diffEntry = comparison.files.find(
-                    f => f.filename === filePath
-                );
+                    const diffEntry = comparison.files.find(
+                        f => f.filename === filePath
+                    );
 
-                if (diffEntry) {
-                    isTextFile = diffEntry.patch !== undefined;
+                    if (diffEntry) {
+                        isTextFile = diffEntry.patch !== undefined;
+                    }
+                } catch (err) {
+                    // Failure here is not fatal; we’ll fall back to metadata check below
+                    core.warning(`Diff check failed: ${err.message}`);
                 }
-            } catch (err) {
-                // Failure here is not fatal; we’ll fall back to metadata check below
-                core.warning(`Diff check failed: ${err.message}`);
             }
 
             // 2.  If the file was NOT in the diff (unchanged) or diff lookup failed,
@@ -99,17 +102,33 @@ class GitHubAPI {
             }
 
             if (!isTextFile) {
-                return "[Binary file not shown in review]";
+                throw new FileReadError("binary", "Binary file not shown in review");
             }
 
             // ─────────────  return decoded content  ─────────────
             if (fileMetadata.content && fileMetadata.encoding === "base64") {
                 return Buffer.from(fileMetadata.content, "base64").toString("utf-8");
             }
-            return "[File content unavailable]";
+            throw new FileReadError("unavailable", "File content unavailable");
         } catch (error) {
+            if (error instanceof FileReadError) {
+                throw error;
+            }
             core.error(`Error retrieving file content: ${error.message}`);
-            return `[Error retrieving file content: ${error.message}]`;
+            throw new FileReadError("error", `Error retrieving file content: ${error.message}`);
+        }
+    }
+
+    /**
+     * Same as getFileContent, but returns a placeholder text for the AI model
+     * (e.g. "[Binary file not shown in review]") instead of throwing.
+     */
+    async getContent(owner, repo, baseRef, actualRef, filePath) {
+        core.info(`getContent(${baseRef}, ${actualRef}, ${filePath})`);
+        try {
+            return await this.getFileContent(owner, repo, baseRef, actualRef, filePath);
+        } catch (error) {
+            return error.placeholder;
         }
     }
 
@@ -192,6 +211,21 @@ class GitHubAPI {
             { owner, repo, pull_number: prNumber }
         );
         return commits;
+    }
+
+    /** Lists the file paths of the repository tree at ref. */
+    async listFiles(owner, repo, ref) {
+        core.info(`listFiles(${ref})`);
+        const { data: tree } = await this.octokit.rest.git.getTree({
+            owner,
+            repo,
+            tree_sha: ref,
+            recursive: "true",
+        });
+        if (tree.truncated) {
+            core.warning("Repository tree is too large and was truncated: review rules globs may miss files");
+        }
+        return tree.tree.filter(item => item.type === "blob").map(item => item.path);
     }
 
     async getFilesBetweenCommits(owner, repo, baseCommit, headCommit) {

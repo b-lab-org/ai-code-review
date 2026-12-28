@@ -370,7 +370,6 @@ describe("getAIAgent", () => {
             _aiProvider: provider,
             _apiKey: "key",
             _model: "some-model",
-            _reviewRulesContent: "be strict",
         });
         processor._setupReviewTools();
         return processor.getAIAgent();
@@ -387,11 +386,11 @@ describe("getAIAgent", () => {
         expect(agentFor(provider).constructor.name).toBe(className);
     });
 
-    test("passes the model, rules, and tools to the agent", () => {
+    test("passes the model and tools to the agent; review rules are set later, per batch", () => {
         const agent = agentFor("openai");
         expect(agent).toBeInstanceOf(OpenAIAgent);
         expect(agent.model).toBe("some-model");
-        expect(agent.reviewRulesContent).toBe("be strict");
+        expect(agent.reviewRulesContent).toBeNull();
         expect(agent.fileContentGetter).toEqual(expect.any(Function));
         expect(agent.fileCommentator).toEqual(expect.any(Function));
         expect(agent.codebaseSearcher).toBeNull();
@@ -400,6 +399,89 @@ describe("getAIAgent", () => {
 
     test("an unsupported provider is rejected", () => {
         expect(() => agentFor("nope")).toThrow("Unsupported AI provider: nope");
+    });
+});
+
+describe("_loadReviewRules", () => {
+    const FRONT = (globs, body) => `---\npaths:\n${globs.map(g => `  - "${g}"`).join("\n")}\n---\n${body}\n`;
+
+    test("does nothing when no rules were requested", async () => {
+        const api = fakeApi({ listFiles: jest.fn(), getFileContent: jest.fn() });
+        const processor = createProcessor(api, { _reviewRulesPatterns: [] });
+
+        await processor._loadReviewRules();
+
+        expect(processor.reviewRules).toEqual([]);
+        expect(api.getFileContent).not.toHaveBeenCalled();
+    });
+
+    test("through the GitHub API: lists files only for globs and reads at the head commit", async () => {
+        const contents = { "REVIEW.md": "always", "docs/go.md": FRONT(["**/*.go"], "go rules") };
+        const api = fakeApi({
+            listFiles: jest.fn().mockResolvedValue(["docs/go.md", "docs/sub/x.md", "README.md"]),
+            getFileContent: jest.fn(async (_o, _r, _b, _h, filePath) => contents[filePath]),
+        });
+        const processor = createProcessor(api, { _reviewRulesPatterns: ["REVIEW.md", "docs/*.md"] });
+
+        await processor._loadReviewRules();
+
+        expect(api.listFiles).toHaveBeenCalledTimes(1);
+        expect(api.listFiles).toHaveBeenCalledWith(OWNER, REPO, HEAD);
+        expect(api.getFileContent).toHaveBeenCalledWith(OWNER, REPO, HEAD, HEAD, "docs/go.md");
+        expect(processor.reviewRules).toEqual([
+            { path: "REVIEW.md", paths: null, body: "always" },
+            { path: "docs/go.md", paths: ["**/*.go"], body: "go rules" },
+        ]);
+    });
+
+    test("with a local checkout: lists and reads files at the head commit", async () => {
+        const repo = createRepo("load-rules-");
+        try {
+            repo.writeFile("REVIEW.md", "always\n");
+            repo.writeFile("docs/a.md", FRONT(["src/**"], "a rules"));
+            repo.writeFile("docs/b.txt", "not markdown\n");
+            const sha = repo.commitAll("init");
+            const processor = createProcessor(fakeApi(), {
+                _localContext: new LocalContext(repo.dir),
+                _headCommit: sha,
+                _reviewRulesPatterns: ["REVIEW.md", "docs/*.md"],
+            });
+
+            await processor._loadReviewRules();
+
+            expect(processor.reviewRules.map(r => r.path)).toEqual(["REVIEW.md", "docs/a.md"]);
+            expect(processor.reviewRules[1]).toMatchObject({ paths: ["src/**"], body: "a rules" });
+        } finally {
+            repo.remove();
+        }
+    });
+
+    test("a rules file that cannot be read is skipped with a warning and never becomes rule text", async () => {
+        const { FileReadError } = require("../src/file-read-error");
+        const api = fakeApi({
+            getFileContent: jest.fn(async (_o, _r, _b, _h, filePath) => {
+                if (filePath === "bad.md") {
+                    throw new FileReadError("binary", "Binary file not shown in review");
+                }
+                return "good rules";
+            }),
+        });
+        const processor = createProcessor(api, { _reviewRulesPatterns: ["bad.md", "good.md"] });
+
+        await processor._loadReviewRules();
+
+        expect(processor.reviewRules.map(r => r.path)).toEqual(["good.md"]);
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("bad.md: Binary file not shown in review"));
+    });
+
+    test("a failure to list files is a warning, not an error", async () => {
+        const api = fakeApi({ listFiles: jest.fn().mockRejectedValue(new Error("tree failed")), getFileContent: jest.fn() });
+        const processor = createProcessor(api, { _reviewRulesPatterns: ["docs/*.md"] });
+
+        await processor._loadReviewRules();
+
+        expect(processor.reviewRules).toEqual([]);
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("tree failed"));
     });
 });
 

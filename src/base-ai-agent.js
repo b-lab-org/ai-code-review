@@ -44,6 +44,11 @@ class BaseAIAgent {
         this.MAX_CACHE_ENTRIES = constants.MAX_CACHE_ENTRIES;
     }
 
+    /** Sets the review rules used in the system prompt (the rules can differ for each batch of files). */
+    setReviewRulesContent(reviewRulesContent) {
+        this.reviewRulesContent = reviewRulesContent;
+    }
+
     getSystemPrompt() {
         let prompt = `You are an expert code reviewer analyzing a GitHub pull request as part of an automated CI pipeline. You must work independently without human interaction. Review for logical errors, bugs, and security issues.
 
