@@ -2,6 +2,7 @@ const picomatch = require("picomatch");
 const YAML = require("yaml");
 
 const core = require("./core-wrapper");
+const { isRelativeInside } = require("./path-utils");
 
 const GLOB_CHARS = /[*?[\]{}]/;
 const MATCH_OPTIONS = { dot: true };
@@ -50,7 +51,7 @@ function parseList(raw) {
     for (const item of splitList(raw)) {
         // eslint-disable-next-line no-control-regex
         const pattern = item.replace(/[\x00-\x1F]/g, "").replace(/^(\.\/)+/, "");
-        if (!pattern || pattern.startsWith("/") || pattern.split("/").includes("..")) {
+        if (!isRelativeInside(pattern)) {
             core.warning(`Ignoring review rules pattern "${item}": must be a relative path inside the repository`);
             continue;
         }
