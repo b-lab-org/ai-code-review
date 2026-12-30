@@ -3,13 +3,38 @@ const Anthropic = require("@anthropic-ai/sdk");
 const BaseAIAgent = require("./base-ai-agent");
 const core = require("./core-wrapper");
 const { MAX_REVIEW_ITERATIONS } = require("./constants");
+const { UsageTracker } = require("./usage-tracker");
 
 const c_max_completion_tokens = 8192;
+
+/**
+ * Maps an Anthropic message to the UsageTracker's unified shape.
+ * Anthropic's input_tokens excludes cache reads and writes, so they are added back.
+ */
+function toUnifiedUsage(message) {
+    const usage = message.usage;
+    if (!usage) {
+        return null;
+    }
+    const cached = usage.cache_read_input_tokens ?? 0;
+    const created = usage.cache_creation_input_tokens ?? 0;
+    return {
+        model: message.model,
+        finishReason: message.stop_reason,
+        toolCalls: (message.content ?? []).filter((block) => block.type === "tool_use").length,
+        promptTokens: (usage.input_tokens ?? 0) + cached + created,
+        cachedTokens: cached,
+        cacheCreationTokens: created,
+        completionTokens: usage.output_tokens
+    };
+}
+
 
 class AnthropicAgent extends BaseAIAgent {
     constructor(apiKey, fileContentGetter, fileCommentator, model, reviewRulesContent, codebaseSearcher) {
         super(apiKey, fileContentGetter, fileCommentator, model, reviewRulesContent, codebaseSearcher);
         this.anthropic = new Anthropic({ apiKey });
+        this.usage = new UsageTracker();
     }
 
     initialize() {
@@ -221,7 +246,8 @@ class AnthropicAgent extends BaseAIAgent {
                 });
             }
 
-            const initialMessage = await this.anthropic.messages.create({
+            this.usage.reset();
+            const initialMessage = await this.createMessage("initial", {
                 model: this.model,
                 max_tokens: c_max_completion_tokens,
                 system: this.getSystemPrompt(),
@@ -229,7 +255,9 @@ class AnthropicAgent extends BaseAIAgent {
                 tools: tools
             });
 
-            return await this.handleMessageResponse(initialMessage, tools, reviewState);
+            const summary = await this.handleMessageResponse(initialMessage, tools, reviewState);
+            this.usage.logSummary();
+            return summary;
         } catch (error) {
             throw new Error(`Error during review: ${error.message}`);
         }
@@ -326,7 +354,7 @@ class AnthropicAgent extends BaseAIAgent {
             return reviewState.summary;
         }
 
-        const nextMessage = await this.anthropic.messages.create({
+        const nextMessage = await this.createMessage("follow-up", {
             model: this.model,
             max_tokens: c_max_completion_tokens,
             system: this.getSystemPrompt(),
@@ -337,9 +365,14 @@ class AnthropicAgent extends BaseAIAgent {
         return this.handleMessageResponse(nextMessage, tools, reviewState);
     }
 
+    /** Messages call with usage tracking (timing, tokens, LiteLLM headers). */
+    createMessage(label, params) {
+        return this.usage.trackCall(label, this.anthropic.messages.create(params), toUnifiedUsage);
+    }
+
     async synthesizeSummary(batchSummaries) {
         const { system, user } = this.getSynthesisPrompt(batchSummaries);
-        const response = await this.anthropic.messages.create({
+        const response = await this.createMessage("synthesis", {
             model: this.model,
             max_tokens: 4096,
             system,

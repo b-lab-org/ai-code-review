@@ -3,6 +3,22 @@ const { OpenAI } = require("openai");
 const core = require("./core-wrapper");
 const BaseAIAgent = require("./base-ai-agent");
 const { MAX_REVIEW_ITERATIONS } = require("./constants");
+const { UsageTracker } = require("./usage-tracker");
+
+/** Maps an OpenAI chat completion to the UsageTracker's unified shape. */
+function toUnifiedUsage(response) {
+    const usage = response.usage;
+    const choice = response.choices?.[0];
+    return usage ? {
+        model: response.model,
+        finishReason: choice?.finish_reason,
+        toolCalls: choice?.message?.tool_calls?.length ?? 0,
+        promptTokens: usage.prompt_tokens,
+        cachedTokens: usage.prompt_tokens_details?.cached_tokens,
+        completionTokens: usage.completion_tokens,
+        reasoningTokens: usage.completion_tokens_details?.reasoning_tokens
+    } : null;
+}
 
 /**
  * OpenAIAgent
@@ -23,6 +39,8 @@ class OpenAIAgent extends BaseAIAgent {
             core.info(`Using custom baseURL: ${baseURL}`);
             this.openai = new OpenAI({ apiKey, baseURL, maxRetries: 10 });
         }
+
+        this.usage = new UsageTracker();
 
         this.tools = [
             {
@@ -212,7 +230,7 @@ class OpenAIAgent extends BaseAIAgent {
                 /* ── follow-up call ── */
                 try {
                     core.info(`Sending follow-up request to OpenAI with model: ${this.model}`);
-                    const followUp = await this.openai.chat.completions.create({
+                    const followUp = await this.createCompletion("follow-up", {
                         model: this.model,
                         messages: [
                             { role: "system", content: this.getSystemPrompt() },
@@ -291,7 +309,8 @@ class OpenAIAgent extends BaseAIAgent {
 
         try {
             core.info(`Sending initial request to OpenAI with model: ${this.model}`);
-            const initial = await this.openai.chat.completions.create({
+            this.usage.reset();
+            const initial = await this.createCompletion("initial", {
                 model: this.model,
                 messages: [
                     { role: "system", content: this.getSystemPrompt() },
@@ -301,6 +320,7 @@ class OpenAIAgent extends BaseAIAgent {
             });
             const initialMessage = initial.choices[0].message;
             reviewSummary = await this.handleMessageResponse(initialMessage, reviewState);
+            this.usage.logSummary();
             return reviewSummary;
         } catch (error) {
             core.error(`OpenAI API error: ${error.message}`);
@@ -314,7 +334,7 @@ class OpenAIAgent extends BaseAIAgent {
 
     async synthesizeSummary(batchSummaries) {
         const { system, user } = this.getSynthesisPrompt(batchSummaries);
-        const response = await this.openai.chat.completions.create({
+        const response = await this.createCompletion("synthesis", {
             model: this.model,
             messages: [
                 { role: "system", content: system },
@@ -322,6 +342,11 @@ class OpenAIAgent extends BaseAIAgent {
             ]
         });
         return response.choices[0].message.content;
+    }
+
+    /** Chat completion with usage tracking (timing, tokens, LiteLLM headers). */
+    createCompletion(label, params) {
+        return this.usage.trackCall(label, this.openai.chat.completions.create(params), toUnifiedUsage);
     }
 
     /* helper stubs (public API unchanged) ------------------------------ */
